@@ -730,6 +730,27 @@ article.post > .meta {
 .prose .architecture-figure > a { display: block; border: 0; }
 .prose .architecture-figure img { width: 100%; height: auto; margin: 0; }
 .prose .architecture-figure figcaption { margin-top: 10px; color: var(--muted); font-size: 14px; line-height: 1.7; text-align: center; }
+
+/* RTS.Viz 相机数据流图 */
+.camera-flow { margin: 28px 0; font-size: 15px; line-height: 1.55; color: #243542; }
+.camera-flow figcaption { margin-bottom: 14px; font-size: 20px; font-weight: 700; color: var(--heading); }
+.camera-flow .cf-source { padding: 10px 14px; background: #f0f4f7; border-left: 4px solid #6b8291; }
+.camera-flow span, .camera-flow li strong { display: block; }
+.camera-flow .cf-entry { margin: 6px 0 6px 14px; font-size: 14px; color: var(--body); }
+.camera-flow .cf-thread { padding: 12px; border: 2px dashed #738898; border-radius: 8px; background: #fafcfd; }
+.camera-flow .cf-thread-title { display: block; margin-bottom: 10px; color: #394f60; }
+.camera-flow .cf-lanes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.camera-flow .cf-lane-title { display: block; padding-bottom: 6px; border-bottom: 2px solid #aab9c4; font-size: 17px; }
+.camera-flow ol { list-style: none; margin: 8px 0 0; padding: 0; }
+.camera-flow li { position: relative; margin: 0; padding: 8px 10px; border: 1px solid #d0dae1; border-radius: 5px; background: #fff; }
+.camera-flow li + li { margin-top: 18px; }
+.camera-flow li + li::before { content: '↓'; position: absolute; top: -19px; left: 13px; line-height: 18px; color: #506574; }
+.camera-flow .cf-write { background: #fff5e9; border-color: #d6a264; }
+.camera-flow .cf-reuse { background: #e8f5f0; border-color: #81b7a5; }
+.camera-flow .cf-branch { margin-top: 6px; padding-left: 8px; border-left: 2px solid #b67a36; }
+@media (max-width: 600px) {
+    .camera-flow .cf-lanes { grid-template-columns: 1fr; gap: 18px; }
+}
 .prose .reading-exercise { margin: 24px 0; padding: 16px 20px; border: 1px solid var(--theme-200); border-radius: 6px; }
 .prose .reading-exercise summary { cursor: pointer; color: var(--theme-700); font-weight: 600; }
 .prose .reading-exercise p { margin: 16px 0 0; }

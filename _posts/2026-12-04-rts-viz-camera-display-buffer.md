@@ -91,6 +91,38 @@ private BitmapImage ToBitmapImage(Bitmap bitmap)
 
 改动落在 `ImageGatherViewModel` 和 `ImageViewModel`。回调仍在 UI 线程同步执行。每个安装位置各有一个 `ImageViewModel`，由它持有自己的 `WriteableBitmap`。
 
+<figure class="camera-flow" id="camera-data-flow" aria-labelledby="camera-flow-title">
+  <figcaption id="camera-flow-title">一张相机图像，从源帧到 WPF 显示缓冲</figcaption>
+  <div class="cf-source"><strong>共同输入 · 已解码的源 Mat</strong><span>显示端读取源像素。开启录制时，写入器也读取这张原方向的图。</span></div>
+  <div class="cf-entry">↓ Dispatcher.Invoke 同步进入</div>
+  <div class="cf-thread">
+    <strong class="cf-thread-title">WPF UI 线程</strong>
+    <div class="cf-lanes">
+      <div class="cf-lane">
+        <strong class="cf-lane-title">优化前 · 每帧重建</strong>
+        <ol>
+          <li class="cf-write"><strong>Clone · 整帧复制</strong><span>源 Mat → 新 Mat。每帧分配独立像素缓冲。</span></li>
+          <li class="cf-write"><strong>Flip · 仅镜像时整帧覆盖</strong><span>再读源 Mat → 上一步的 Mat。普通画面跳过此步。</span></li>
+          <li class="cf-write"><strong>ToBitmap · 整帧转换写入</strong><span>上一步的 Mat → 新 GDI Bitmap 的像素缓冲。</span></li>
+          <li class="cf-write"><strong>Save(Bmp) · 整帧序列化</strong><span>GDI Bitmap → 新 MemoryStream，写入 BMP 头和像素数据。</span></li>
+          <li><strong>BitmapImage · 每帧新建</strong><span>从流初始化，冻结，再赋给 cam.Image。</span></li>
+        </ol>
+      </div>
+      <div class="cf-lane">
+        <strong class="cf-lane-title">优化后 · 每路相机复用</strong>
+        <ol>
+          <li class="cf-reuse"><strong>取得本路 WriteableBitmap</strong><span>宽、高、格式相同就复用；首帧或规格变化时才新建。</span></li>
+          <li><strong>Lock → FromPixelData</strong><span>临时 Mat 直接指向位图的 BackBuffer。这一步只建视图，无整帧复制。</span></li>
+          <li class="cf-write"><strong>从源 Mat 整帧写入一次</strong><span>按显示方向二选一，目标都是本路复用的 BackBuffer。</span><div class="cf-branch"><b>普通</b> CopyTo → 直接复制<br><b>镜像</b> Flip → 翻转写入</div></li>
+          <li><strong>AddDirtyRect → Unlock</strong><span>标记整幅画面已更新，解锁，交给 WPF 显示。</span></li>
+        </ol>
+      </div>
+    </div>
+  </div>
+</figure>
+
+沿左栏数，普通画面有三处明确的整帧写入：克隆、转 GDI 位图、写 BMP 流；镜像画面再加一次翻转覆盖。右栏在相同规格的连续帧之间复用显示位图，每张图仍需写一次像素。这里统计的是显示代码中可辨认的整帧操作，WPF 内部解码、合成及最终上屏可能发生的额外搬运未计入。
+
 | 环节 | 旧实现 | 新实现及原因 |
 | --- | --- | --- |
 | 显示对象的寿命 | 每帧构造、冻结并绑定新的 `BitmapImage` | 首帧创建 `WriteableBitmap`。宽、高、像素格式都相同时更新同一对象，任一项改变才重建。 |
