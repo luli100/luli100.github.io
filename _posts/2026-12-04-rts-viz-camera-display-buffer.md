@@ -18,15 +18,63 @@ toc:
 
 在 RTS.Viz 里同时打开雷达场景和前、后、左、右四路相机，以正常速度回放一段每 50 毫秒推进一步的录制。如果每一步都更新四张图，WPF 的 UI 线程一秒就要接手 80 张。解码器交过来的已经是像素，为了把它们显示在窗口里，程序还要做多少事？
 
-原来，每张图都要在内存里写成一次 BMP，再交给 WPF 创建一张位图。改成每路相机复用自己的显示缓冲后，双路回放中，单张图的 UI 回调 P95 从 **6.85 ms 降到 1.23 ms**。另一次四路回放持续半小时，整个进程每推进一步的托管分配从 **12.20 MiB 降到 2.54 MiB**。下面沿着一张图的去向，看看这两笔开销分别省在哪里。
+原来，每张图都要在内存里写成一次 BMP，再交给 WPF 创建一张位图。改成每路相机复用自己的显示缓冲后，双路回放中，单张图的 UI 回调 P95（第 95 百分位耗时，约 95% 的回调能在这个时间内完成）从 **6.85 ms 降到 1.23 ms**。另一次四路回放持续半小时，整个进程每推进一步的托管分配从 **12.20 MiB 降到 2.54 MiB**。下面沿着一张图的去向，看看这两笔开销分别省在哪里。
 
 ## 一张图为什么要走这么远 {#old-path}
 
-实时相机和按帧回放都把解码后的 OpenCV `Mat` 交给 `CameraImage_DataComed`。旧实现通过同步的 `Dispatcher.Invoke` 进入 UI 线程，依次做了这些事：
+实时相机和按帧回放共用下面的回调。先看旧版 `aeae7986c` 的 `ImageGatherViewModel`。留意 `Dispatcher.Invoke` 的大括号：从复制像素到给 `cam.Image` 赋值，整段都在 UI 线程上同步执行。
 
-1. 调用 `Mat.Clone()` 复制整帧。如果相机需要水平镜像，再用 `Cv2.Flip` 把翻转结果写到刚复制的那块内存里。
-2. 用 `BitmapConverter.ToBitmap` 把 OpenCV 图像转成 `System.Drawing.Bitmap`，再把它按 BMP 格式写入新建的 `MemoryStream`。
-3. 将流的位置移回开头，创建 WPF 的 `BitmapImage`，从流初始化并冻结它，最后替换界面绑定的图像。下一帧到达，再走一遍。
+```csharp
+private void CameraImage_DataComed(CameraImage ci)
+{
+    var cam = this.Cameras[ci.InstallLocation];
+    cam.IsOpened = true;
+    App.Current.Dispatcher.Invoke(() =>
+    {
+        var mat = ci.Mat.Clone();
+        if (cam.IsFlip)
+        {
+            Cv2.Flip(ci.Mat, mat, FlipMode.Y);
+        }
+        var image = BitmapConverter.ToBitmap(mat);
+        if (image != null)
+        {
+            cam.Image = ToBitmapImage(image);
+        }
+        mat.Dispose();
+        ci.isUsed = true;
+        if (!App.GetService<CameraRecordService>().IsRecording)
+        {
+            ci.isWrited = true;
+        }
+        if (ci.isWrited && ci.isUsed)
+        {
+            ci.Mat.Dispose();
+        }
+    });
+}
+```
+
+后视相机打开水平镜像时，`ci.Mat.Clone()` 先分配一块目标内存，把原图完整复制进去。紧接着，`Cv2.Flip(ci.Mat, mat, FlipMode.Y)` 又从原图读取像素，用翻转结果覆盖刚复制的内容。这块独立内存让录制端能继续读取原图，但翻转并不需要目标里预先放着一份原图。普通相机跳过了翻转，仍然要克隆，再调用 `BitmapConverter.ToBitmap(mat)` 创建另一种位图。
+
+更大的托管分配藏在看起来像一次赋值的 `cam.Image = ToBitmapImage(image)` 里。展开同一版本的辅助函数：
+
+```csharp
+private BitmapImage ToBitmapImage(Bitmap bitmap)
+{
+    BitmapImage bi = new BitmapImage();
+    bi.BeginInit();
+    MemoryStream ms = new MemoryStream();
+    bitmap.Save(ms, ImageFormat.Bmp);
+    ms.Seek(0, SeekOrigin.Begin);
+    bi.StreamSource = ms;
+    bi.EndInit();
+    bi.Freeze();
+    return bi;
+}
+```
+
+`bitmap.Save(ms, ImageFormat.Bmp)` 把整张图按 BMP 格式写入新建的托管内存流。随后把流移回开头，交给新建的 WPF 位图初始化。代码没有写磁盘，像素却走了一遍“写成文件格式，再按流载入”的路径。`Freeze()` 冻结的是这一张位图，下一帧调用这个函数时，仍会重新创建流和位图。
 
 拿一张 1280 × 720 的三通道图来算，仅像素就有 `1280 × 720 × 3 = 2,764,800` 字节，约 **2.64 MiB**。从 `Bitmap` 到内存流这一段，又要写出一份接近整帧大小的数据。多路解码可以分别进行，这几次转换却都挤在同一个 UI 线程上。它处理相机图像时，雷达视图的更新和鼠标交互也在等它。
 
@@ -50,26 +98,49 @@ toc:
 | 水平镜像 | 先克隆整帧，再把翻转结果覆盖到克隆上，然后继续转换 | `Cv2.Flip` 直接将结果写进显示缓冲，一次操作完成镜像和目标写入。录制端仍能读取原方向的源帧。 |
 | 通知 WPF 更新 | 通过替换图像对象让控件拿到新画面 | 锁住缓冲，写完后用 `AddDirtyRect` 标记整幅画面已更新，再解锁。同一个图像对象也能显示下一帧。 |
 
-下面是核心写入片段，省略了位图的创建和格式选择。`target` 是指向 WPF 缓冲区的临时 OpenCV 视图，本身无需再申请一整帧的像素空间。
+对照新版 `3aae01f85` 的 `ImageViewModel.UpdateImage`。回调在同一个 Dispatcher 中调用 `camera.UpdateImage(ci.Mat)`。普通画面可以沿着 `this.Image → bitmap.BackBuffer → frame.CopyTo(target)` 读下去；打开镜像时，最后一步换成 `Cv2.Flip(frame, target, FlipMode.Y)`。两条路径都从原帧读，直接向显示缓冲写。
 
 ```csharp
-bitmap.Lock();
-try
+internal void UpdateImage(Mat frame)
 {
-    using var target = Mat.FromPixelData(
-        frame.Rows, frame.Cols, type, bitmap.BackBuffer, bitmap.BackBufferStride);
-    if (this.IsFlip)
-        Cv2.Flip(frame, target, FlipMode.Y);
-    else
-        frame.CopyTo(target);
+    var type = frame.Type();
+    PixelFormat format = (type.Depth, type.Channels) switch
+    {
+        (MatType.CV_8U, 1) => PixelFormats.Gray8,
+        (MatType.CV_8U, 3) => PixelFormats.Bgr24,
+        (MatType.CV_8U, 4) => PixelFormats.Bgr32,
+        _ => throw new ArgumentException($"不支持的相机图像格式：{type}", nameof(frame)),
+    };
+    var bitmap = this.Image as WriteableBitmap;
+    if (bitmap == null || bitmap.PixelWidth != frame.Cols || bitmap.PixelHeight != frame.Rows || bitmap.Format != format)
+    {
+        bitmap = new WriteableBitmap(frame.Cols, frame.Rows, 96, 96, format, null);
+    }
 
-    bitmap.AddDirtyRect(new Int32Rect(0, 0, frame.Cols, frame.Rows));
-}
-finally
-{
-    bitmap.Unlock();
+    bitmap.Lock();
+    try
+    {
+        // BackBuffer 的行步长可能含对齐填充，Mat 只在本次锁定期间引用这块内存。
+        using var target = Mat.FromPixelData(frame.Rows, frame.Cols, type, bitmap.BackBuffer, bitmap.BackBufferStride);
+        if (this.IsFlip)
+        {
+            Cv2.Flip(frame, target, FlipMode.Y);
+        }
+        else
+        {
+            frame.CopyTo(target);
+        }
+        bitmap.AddDirtyRect(new Int32Rect(0, 0, frame.Cols, frame.Rows));
+    }
+    finally
+    {
+        bitmap.Unlock();
+    }
+    this.Image = bitmap;
 }
 ```
+
+对照旧函数里的两个 `new`，这里的 `new WriteableBitmap` 放在了尺寸和格式检查的分支里。同一路相机的下一张图只要规格相同，就会拿回上次的位图。`Mat.FromPixelData` 为已有的 WPF 像素内存创建临时视图，因此 `CopyTo` 和 `Flip` 都有现成的写入位置。
 
 有两个容易写错的细节。其一，`Mat` 只在位图锁定期间引用这块内存，下一行从哪里开始由 WPF 提供的 `BackBufferStride` 决定。行尾可能有对齐填充，直接用“宽 × 通道数”推算地址，奇数宽的图就可能从第二行开始错位。其二，输入支持 8 位单通道、三通道和四通道，分别对应 `Gray8`、`Bgr24` 和 `Bgr32`。即使宽高相同，从灰度切换到彩色时也必须换位图，否则会按错误的布局解释像素。
 
